@@ -172,6 +172,35 @@ class S3ResourceManager extends Component
     }
 
     /**
+     * Distinguish a missing permanent object from a lookup that did not answer.
+     * Callers that only need a boolean keep using storedObjectExists().
+     *
+     * @param string $key
+     * @return string present, missing, or unknown
+     */
+    public function permanentObjectPresence($key)
+    {
+        try {
+            $this->getClient()->headObject([
+                'Bucket' => $this->bucket,
+                'Key' => $key,
+            ]);
+
+            return 'present';
+        } catch (\Throwable $e) {
+            if ($e instanceof \Aws\Exception\AwsException) {
+                $code = (string) $e->getAwsErrorCode();
+                $status = (int) $e->getStatusCode();
+                if ($code === 'NoSuchKey' || $code === 'NotFound' || $status === 404) {
+                    return 'missing';
+                }
+            }
+
+            return 'unknown';
+        }
+    }
+
+    /**
      * @param string $key
      * @return array{bytes: string, contentType: string}
      */

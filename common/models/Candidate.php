@@ -131,6 +131,12 @@ class Candidate extends \yii\db\ActiveRecord implements \yii\web\IdentityInterfa
     /** @var array<string, array{old: string, new: string}> */
     private $_civilPhotoCopies = [];
 
+    /** @var string[] Advisory lock names held for the staged photos in this save. */
+    private $_civilObjectLockNames = [];
+
+    /** @var array<string, bool> Permanent keys this save copied because they were missing. */
+    private $_civilObjectsCreated = [];
+
     /**
      * A side already copied for this save must not be copied again in beforeSave.
      */
@@ -3257,14 +3263,25 @@ class Candidate extends \yii\db\ActiveRecord implements \yii\web\IdentityInterfa
             return false;
         }
 
-        // 1) Copy new file from temp bucket to permanent bucket FIRST.
-        //    Only after a successful copy do we touch the old file.
+        // Copy only when this permanent name is confirmed missing. A failed
+        // lookup is not an empty destination, and an existing object keeps
+        // its bytes.
         try {
-
-            Yii::$app->resourceManager->copy($fileName, $targetPath, $sourceBucket);
-
+            $this->withCivilObjectLock($targetPath, function () use ($fileName, $targetPath, $sourceBucket) {
+                $presence = $this->civilObjectPresence($targetPath);
+                if ($presence === 'present') {
+                    if (!$this->civilStoredBytesMatch($fileName, $targetPath)) {
+                        throw new \RuntimeException('civil object replacement differs');
+                    }
+                    return;
+                }
+                if ($presence !== 'missing') {
+                    throw new \RuntimeException('civil object presence unknown');
+                }
+                Yii::$app->resourceManager->copy($fileName, $targetPath, $sourceBucket);
+                $this->_civilObjectsCreated[$targetPath] = true;
+            });
         } catch (\Throwable $e) {
-
             Yii::error([
                 'action'       => 'Candidate::updateCivilId',
                 'candidate_id' => $this->candidate_id ?? null,
@@ -3273,7 +3290,7 @@ class Candidate extends \yii\db\ActiveRecord implements \yii\web\IdentityInterfa
                 'source_bucket'=> $sourceBucket,
                 'target_key'   => $targetPath,
                 'exception'    => get_class($e),
-                'message'      => $e->getMessage(),
+                'reason'       => 'civil object was not copied',
             ], 'candidate.civil-id');
 
             $this->$idSide = $this->getOldAttribute($idSide);
@@ -3385,8 +3402,15 @@ class Candidate extends \yii\db\ActiveRecord implements \yii\web\IdentityInterfa
                     return false;
                 }
 
+                if (!$this->lockStagedCivilObjects()) {
+                    $transaction->rollBack();
+                    $this->addError('candidate_civil_photo_front', Yii::t('app', 'file not available to save.'));
+                    $this->recordUnclaimedCivilPhotos(array_values($this->_civilPhotoCopies), 'civil object lock was not acquired', 'Candidate::saveGuardedCivilRenewal');
+                    return false;
+                }
                 $missingPhotos = $this->missingStagedCivilPhotoAttributes();
                 if ($missingPhotos !== []) {
+                    $this->releaseCivilObjectLocks();
                     $transaction->rollBack();
                     foreach ($missingPhotos as $attribute) {
                         $this->addError($attribute, Yii::t('app', 'file not available to save.'));
@@ -3421,14 +3445,27 @@ class Candidate extends \yii\db\ActiveRecord implements \yii\web\IdentityInterfa
                 ]);
                 if ($updated === 1) {
                     $transaction->commit();
+                    $this->releaseCivilObjectLocks();
                     $this->finishCivilPhotoReplacement();
                     $this->publishGuardedCivilRenewal($stored, $values);
                     return true;
                 }
                 $transaction->rollBack();
+                $this->releaseCivilObjectLocks();
             } catch (\Throwable $e) {
-                if ($transaction !== null && $transaction->isActive) {
-                    $transaction->rollBack();
+                $this->releaseCivilObjectLocks();
+                $plans = array_values($this->_civilPhotoCopies);
+                $rolledBack = false;
+                try {
+                    $rolledBack = $this->rollbackCivilTransaction($transaction);
+                } catch (\Throwable $rollbackError) {
+                    $rolledBack = false;
+                }
+                if ($rolledBack) {
+                    $this->discardUncommittedCivilPhotos();
+                } else {
+                    $this->recordUncertainCivilRollback($plans);
+                    $this->_civilPhotoCopies = [];
                 }
                 throw $e;
             }
@@ -3479,18 +3516,15 @@ class Candidate extends \yii\db\ActiveRecord implements \yii\web\IdentityInterfa
             }
             $referenced[] = $row['candidate_civil_photo_front'] ?? null;
             $referenced[] = $row['candidate_civil_photo_back'] ?? null;
-            \common\components\CivilIdPhotoCommit::applyFailure(
-                Yii::$app->resourceManager,
-                $plans,
-                $referenced
-            );
             $transaction->commit();
         } catch (\Throwable $e) {
             if ($transaction !== null && $transaction->isActive) {
                 $transaction->rollBack();
             }
             $this->recordUnclaimedCivilPhotos($plans, $e->getMessage());
+            return;
         }
+        $this->removePlannedCivilObjects($plans, false, $referenced);
     }
 
     /**
@@ -3545,19 +3579,84 @@ class Candidate extends \yii\db\ActiveRecord implements \yii\web\IdentityInterfa
      */
     private function civilObjectExists($key): bool
     {
+        return $this->civilObjectPresence($key) === 'present';
+    }
+
+    /**
+     * present, missing, or unknown. An exception is unknown, never missing.
+     *
+     * @param string $key
+     */
+    private function civilObjectPresence($key): string
+    {
         $storage = Yii::$app->resourceManager;
         try {
-            if (method_exists($storage, 'storedObjectExists')) {
-                return (bool) $storage->storedObjectExists($key);
+            if (method_exists($storage, 'permanentObjectPresence')) {
+                $presence = $storage->permanentObjectPresence($key);
+                if ($presence === 'present' || $presence === 'missing' || $presence === 'unknown') {
+                    return $presence;
+                }
+
+                return 'unknown';
             }
             if (method_exists($storage, 'fileExists')) {
-                return (bool) $storage->fileExists($key);
+                return $storage->fileExists($key) ? 'present' : 'missing';
+            }
+            if (method_exists($storage, 'storedObjectExists')) {
+                return $storage->storedObjectExists($key) ? 'present' : 'missing';
             }
         } catch (\Throwable $e) {
+            return 'unknown';
+        }
+
+        return 'unknown';
+    }
+
+    /**
+     * True only when the temporary upload and the stored object are the same bytes.
+     * An unreadable pair is not a match.
+     *
+     * @param string $tempName
+     * @param string $targetPath
+     */
+    private function civilStoredBytesMatch($tempName, $targetPath): bool
+    {
+        $stored = $this->civilReadableBytes(Yii::$app->resourceManager, $targetPath);
+        $incoming = $this->civilReadableBytes(Yii::$app->temporaryBucketResourceManager, $tempName);
+        if (!is_string($stored) || !is_string($incoming)) {
             return false;
         }
 
-        return false;
+        return hash('sha256', $stored) === hash('sha256', $incoming);
+    }
+
+    /**
+     * @param object $storage
+     * @param string $key
+     */
+    private function civilReadableBytes($storage, $key): ?string
+    {
+        try {
+            if (method_exists($storage, 'readStoredObject')) {
+                $read = $storage->readStoredObject($key);
+                return is_array($read) && array_key_exists('bytes', $read) ? (string) $read['bytes'] : null;
+            }
+            if (!isset($storage->root) && isset($storage->inner)) {
+                $storage = $storage->inner;
+            }
+            if (isset($storage->root) && is_string($storage->root) && $storage->root !== '') {
+                $path = rtrim($storage->root, '/\\') . '/' . ltrim((string) $key, '/');
+                if (!is_file($path)) {
+                    return null;
+                }
+                $bytes = file_get_contents($path);
+                return $bytes === false ? null : $bytes;
+            }
+        } catch (\Throwable $e) {
+            return null;
+        }
+
+        return null;
     }
 
     /**
@@ -3577,6 +3676,30 @@ class Candidate extends \yii\db\ActiveRecord implements \yii\web\IdentityInterfa
             'candidate_id' => $this->candidate_id ?? null,
             'unclaimed_plans' => $plansForReview,
             'reason' => $reason,
+        ], 'candidate.civil-id');
+    }
+
+    /**
+     * The database may still be inside the failed transaction. Keep every
+     * object and record only the keys.
+     *
+     * @param array<int, array{old?: string, new?: string}> $plans
+     */
+    private function recordUncertainCivilRollback(array $plans): void
+    {
+        $keys = [];
+        foreach ($plans as $plan) {
+            foreach (['old', 'new'] as $field) {
+                $key = (string) ($plan[$field] ?? '');
+                if ($key !== '') {
+                    $keys[$key] = true;
+                }
+            }
+        }
+        Yii::warning([
+            'action' => 'Candidate::saveGuardedCivilRenewal',
+            'reason' => 'rollback outcome uncertain',
+            'object_keys' => array_keys($keys),
         ], 'candidate.civil-id');
     }
 
@@ -3734,21 +3857,19 @@ class Candidate extends \yii\db\ActiveRecord implements \yii\web\IdentityInterfa
                 $this->recordUnclaimedCivilPhotos($plans, 'candidate row was not readable', 'Candidate::finishCivilPhotoReplacement');
                 return;
             }
-            \common\components\CivilIdPhotoCommit::applySuccess(
-                Yii::$app->resourceManager,
-                $plans,
-                [
-                    $row['candidate_civil_photo_front'] ?? null,
-                    $row['candidate_civil_photo_back'] ?? null,
-                ]
-            );
+            $referenced = [
+                $row['candidate_civil_photo_front'] ?? null,
+                $row['candidate_civil_photo_back'] ?? null,
+            ];
             $transaction->commit();
         } catch (\Throwable $e) {
             if ($transaction !== null && $transaction->isActive) {
                 $transaction->rollBack();
             }
             $this->recordUnclaimedCivilPhotos($plans, $e->getMessage(), 'Candidate::finishCivilPhotoReplacement');
+            return;
         }
+        $this->removePlannedCivilObjects($plans, true, $referenced);
     }
 
     /**
@@ -3797,10 +3918,242 @@ class Candidate extends \yii\db\ActiveRecord implements \yii\web\IdentityInterfa
             $row['candidate_civil_photo_front'],
             $row['candidate_civil_photo_back'],
         ];
-        if ($committed) {
-            \common\components\CivilIdPhotoCommit::applySuccess(Yii::$app->resourceManager, array_values($plans), $referenced);
-        } else {
-            \common\components\CivilIdPhotoCommit::applyFailure(Yii::$app->resourceManager, array_values($plans), $referenced);
+        $this->removePlannedCivilObjects(array_values($plans), $committed, $referenced);
+    }
+
+    /**
+     * Clear one stored reference, then delete the object only when no row still
+     * uses it. Both removal actions call this.
+     *
+     * @param string|null $storedKey
+     */
+    public function releaseRemovedCivilPhoto($storedKey): void
+    {
+        $this->releaseUnclaimedCivilObject($storedKey);
+    }
+
+    /**
+     * @param \yii\db\Transaction|null $transaction
+     */
+    protected function rollbackCivilTransaction($transaction): bool
+    {
+        if ($transaction !== null && $transaction->isActive) {
+            $transaction->rollBack();
+
+            return true;
+        }
+
+        return false;
+    }
+
+    /**
+     * @param array<int, array{old?: string, new?: string}> $plans
+     * @param array<int, string|null> $stillReferenced
+     */
+    private function removePlannedCivilObjects(array $plans, bool $committed, array $stillReferenced): void
+    {
+        foreach (\common\components\CivilIdPhotoCommit::keysToRemove($plans, $committed, $stillReferenced) as $key) {
+            $this->releaseUnclaimedCivilObject($key, !$committed);
+        }
+    }
+
+    /**
+     * Delete one permanent object when no supported reader still opens it.
+     * A failed request deletes a copy only when this request created it.
+     * A failed lookup keeps the object.
+     *
+     * @param string|null $storedKey
+     * @param bool $onlyIfCreated
+     */
+    private function releaseUnclaimedCivilObject($storedKey, $onlyIfCreated = false): void
+    {
+        $normalized = \common\components\CivilIdDocumentRead::storageKey($storedKey);
+        if ($normalized === '' || strpos($normalized, '..') !== false) {
+            return;
+        }
+        if ($onlyIfCreated && empty($this->_civilObjectsCreated[$normalized])) {
+            return;
+        }
+        $base = basename($normalized);
+        if ($base === '' || $base === '.' || $base === '..') {
+            $this->recordUnclaimedCivilPhotos([['old' => '', 'new' => $normalized]], 'unusable object name', 'Candidate::releaseUnclaimedCivilObject');
+            return;
+        }
+
+        try {
+            $this->withCivilObjectLock($normalized, function () use ($normalized) {
+                if ($this->civilObjectIsClaimed($normalized)) {
+                    return;
+                }
+                Yii::$app->resourceManager->delete($normalized);
+            });
+        } catch (\Throwable $e) {
+            $this->recordUnclaimedCivilPhotos(
+                [['old' => '', 'new' => $normalized]],
+                get_class($e),
+                'Candidate::releaseUnclaimedCivilObject'
+            );
+        }
+    }
+
+    /**
+     * The lookup returns every stored value that might name this file.
+     * The Civil ID and personal-photo readers then decide the exact match.
+     * A lookup that does not answer keeps the file.
+     *
+     * @param string $normalized
+     */
+    private function civilObjectIsClaimed($normalized): bool
+    {
+        $canonical = [$normalized];
+        $legacy = false;
+        $base = basename($normalized);
+        if (strpos($normalized, 'photos/') === 0) {
+            $rest = substr($normalized, strlen('photos/'));
+            if ($rest !== '') {
+                $canonical[] = $rest;
+            }
+            if ($rest !== '' && strpos($rest, '/') === false) {
+                $canonical[] = 'candidate-civil-id/' . $base;
+                $legacy = true;
+            }
+        }
+        $canonical = array_values(array_unique($canonical));
+        $params = [];
+        $holders = [];
+        foreach ($canonical as $index => $form) {
+            $params[':form' . $index] = $form;
+            $holders[] = ':form' . $index;
+        }
+        $in = implode(', ', $holders);
+        $columns = [
+            'candidate_civil_photo_front',
+            'candidate_civil_photo_back',
+            'candidate_personal_photo',
+        ];
+        $where = [];
+        $mention = 0;
+        foreach ($columns as $column) {
+            $where[] = 'TRIM(LEADING \'/\' FROM TRIM(' . $column . ')) IN (' . $in . ')';
+            $placeholder = ':mention' . $mention;
+            $params[$placeholder] = '%' . $base . '%';
+            $where[] = $column . ' LIKE ' . $placeholder;
+            $mention++;
+        }
+        if ($legacy) {
+            $escaped = str_replace(['\\', '%', '_'], ['\\\\', '\\%', '\\_'], $base);
+            $params[':legacy'] = 'candidate-civil-id/%/' . $escaped;
+            $where[] = 'TRIM(LEADING \'/\' FROM TRIM(candidate_civil_photo_front)) LIKE :legacy';
+            $where[] = 'TRIM(LEADING \'/\' FROM TRIM(candidate_civil_photo_back)) LIKE :legacy';
+        }
+        $table = static::getDb()->quoteTableName(static::tableName());
+        $sql = 'SELECT candidate_civil_photo_front, candidate_civil_photo_back, candidate_personal_photo FROM ' . $table
+            . ' WHERE ' . implode(' OR ', $where);
+        $rows = static::getDb()->createCommand($sql, $params)->queryAll();
+        if (!is_array($rows)) {
+            return true;
+        }
+        foreach ($rows as $row) {
+            if (self::storedValueClaimsObject($row['candidate_civil_photo_front'] ?? null, $normalized)
+                || self::storedValueClaimsObject($row['candidate_civil_photo_back'] ?? null, $normalized)
+                || self::personalPhotoUsesObject($row['candidate_personal_photo'] ?? null, $normalized)
+            ) {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    /**
+     * @param mixed $stored
+     */
+    private static function storedValueClaimsObject($stored, string $normalized): bool
+    {
+        return $normalized !== '' && \common\components\CivilIdDocumentRead::storageKey($stored) === $normalized;
+    }
+
+    /**
+     * @param mixed $stored
+     */
+    private static function personalPhotoUsesObject($stored, string $normalized): bool
+    {
+        if ($normalized === '') {
+            return false;
+        }
+        foreach (self::personalPhotoS3KeysToProbe($stored) as $key) {
+            if ($key === $normalized) {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    /**
+     * Hold the staged objects so a deletion cannot remove them between the
+     * existence check and the database write.
+     */
+    private function lockStagedCivilObjects(): bool
+    {
+        $keys = [];
+        foreach ($this->_civilPhotoCopies as $plan) {
+            $key = (string) ($plan['new'] ?? '');
+            if ($key !== '') {
+                $keys[$key] = true;
+            }
+        }
+        $ordered = array_keys($keys);
+        sort($ordered, SORT_STRING);
+        try {
+            foreach ($ordered as $key) {
+                $name = 'civil-' . substr(hash('sha256', $key), 0, 32);
+                $got = static::getDb()->createCommand('SELECT GET_LOCK(:name, 5)', [':name' => $name])->queryScalar();
+                if ((string) $got !== '1') {
+                    $this->releaseCivilObjectLocks();
+                    return false;
+                }
+                $this->_civilObjectLockNames[] = $name;
+            }
+        } catch (\Throwable $e) {
+            $this->releaseCivilObjectLocks();
+            throw $e;
+        }
+
+        return true;
+    }
+
+    private function releaseCivilObjectLocks(): void
+    {
+        while ($this->_civilObjectLockNames !== []) {
+            $name = array_pop($this->_civilObjectLockNames);
+            try {
+                static::getDb()->createCommand('SELECT RELEASE_LOCK(:name)', [':name' => $name])->execute();
+            } catch (\Throwable $e) {
+                Yii::warning([
+                    'action' => 'Candidate::releaseCivilObjectLocks',
+                    'candidate_id' => $this->candidate_id ?? null,
+                    'reason' => get_class($e),
+                ], 'candidate.civil-id');
+            }
+        }
+    }
+
+    /**
+     * @param callable $callback
+     * @return mixed
+     */
+    private function withCivilObjectLock(string $key, callable $callback)
+    {
+        $name = 'civil-' . substr(hash('sha256', $key), 0, 32);
+        $got = static::getDb()->createCommand('SELECT GET_LOCK(:name, 5)', [':name' => $name])->queryScalar();
+        if ((string) $got !== '1') {
+            throw new \RuntimeException('civil object lock was not acquired');
+        }
+        try {
+            return $callback();
+        } finally {
+            static::getDb()->createCommand('SELECT RELEASE_LOCK(:name)', [':name' => $name])->execute();
         }
     }
 
@@ -3814,15 +4167,41 @@ class Candidate extends \yii\db\ActiveRecord implements \yii\web\IdentityInterfa
         // Staff records a photo plan from beforeSave, which runs inside
         // parent::save(). Decide cleanup only after that has had a chance to
         // record one, so an unrelated save still never touches photo storage.
+        $staged = \common\components\CivilIdPhotoCommit::needsStorage($this->_civilPhotoCopies);
+        if ($staged) {
+            if (!$this->lockStagedCivilObjects()) {
+                $this->addError('candidate_civil_photo_front', Yii::t('app', 'file not available to save.'));
+                $this->recordUnclaimedCivilPhotos(array_values($this->_civilPhotoCopies), 'civil object lock was not acquired', 'Candidate::save');
+                return false;
+            }
+            $missing = $this->missingStagedCivilPhotoAttributes();
+            if ($missing !== []) {
+                $this->releaseCivilObjectLocks();
+                $unconfirmed = [];
+                foreach ($missing as $attribute) {
+                    $side = $attribute === 'candidate_civil_photo_back' ? 'back' : 'front';
+                    $unconfirmed[] = $this->_civilPhotoCopies[$side];
+                    $this->addError($attribute, Yii::t('app', 'file not available to save.'));
+                }
+                // A failed existence check can also mean storage was unavailable.
+                // Protect those keys and inspect only the remaining staged copies.
+                $this->recordUnclaimedCivilPhotos($unconfirmed, 'staged photo unavailable', 'Candidate::save');
+                $this->discardUncommittedCivilPhotos(array_column($unconfirmed, 'new'));
+                return false;
+            }
+        }
+
         try {
             $saved = parent::save($runValidation, $attributeNames);
         } catch (\Throwable $e) {
+            $this->releaseCivilObjectLocks();
             if (\common\components\CivilIdPhotoCommit::needsStorage($this->_civilPhotoCopies)) {
                 $this->reconcileCivilPhotosWithDatabase();
             }
             throw $e;
         }
 
+        $this->releaseCivilObjectLocks();
         if (!\common\components\CivilIdPhotoCommit::needsStorage($this->_civilPhotoCopies)) {
             return $saved;
         }

@@ -517,25 +517,9 @@ class AccountController extends Controller
             ];
         }
 
-        // DB committed first — only then best-effort remove the orphan object.
-        // A file still shown on the other side stays where it is.
-        if (\common\components\CivilIdPhotoCommit::mayDeleteStoredFile($oldFileName, $model->candidate_civil_photo_front)) {
-            $s3Key = Candidate::normalizeCivilIdPermanentS3Key($oldFileName);
-            try {
-                Yii::$app->resourceManager->delete($s3Key);
-            } catch (\Throwable $e) {
-                Yii::warning([
-                    'action'       => 'actionRemoveCivilPhotoBack',
-                    'candidate_id' => $model->candidate_id,
-                    'side'         => 'back',
-                    'filename'     => $oldFileName,
-                    's3_key'       => $s3Key,
-                    'reason'       => Candidate::classifyS3DeleteThrowable($e),
-                    'exception'    => get_class($e),
-                    'message'      => $e->getMessage(),
-                ], 'candidate.civil-id');
-            }
-        }
+        // The reference is already cleared. Delete the object only when no
+        // other stored side still opens it.
+        $model->releaseRemovedCivilPhoto($oldFileName);
 
         return [
             'operation' => 'success',
@@ -581,25 +565,9 @@ class AccountController extends Controller
             ];
         }
 
-        // DB committed first — only then best-effort remove the orphan object.
-        // A file still shown on the other side stays where it is.
-        if (\common\components\CivilIdPhotoCommit::mayDeleteStoredFile($oldFileName, $model->candidate_civil_photo_back)) {
-            $s3Key = Candidate::normalizeCivilIdPermanentS3Key($oldFileName);
-            try {
-                Yii::$app->resourceManager->delete($s3Key);
-            } catch (\Throwable $e) {
-                Yii::warning([
-                    'action'       => 'actionRemoveCivilPhotoFront',
-                    'candidate_id' => $model->candidate_id,
-                    'side'         => 'front',
-                    'filename'     => $oldFileName,
-                    's3_key'       => $s3Key,
-                    'reason'       => Candidate::classifyS3DeleteThrowable($e),
-                    'exception'    => get_class($e),
-                    'message'      => $e->getMessage(),
-                ], 'candidate.civil-id');
-            }
-        }
+        // The reference is already cleared. Delete the object only when no
+        // other stored side still opens it.
+        $model->releaseRemovedCivilPhoto($oldFileName);
 
         return [
             'operation' => 'success',
